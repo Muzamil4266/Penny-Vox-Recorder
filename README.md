@@ -1,6 +1,6 @@
-# Penny-Vox-Recorder
+# Penny-Vox-Recorder((Voice-Activated Recording )
 This android voice recorder records only human speech and ignores all other noises and sounds using Silero VAD. Neural network model, ONNX format.
-# Penny Vox
+# Penny Vox(Voice-Activated Recording )
 
 Android voice recorder that saves **only human speech**. Barks, TV, music, and noise are ignored. Runs in the background with the screen off and shows live status on the lock screen.
 
