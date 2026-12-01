@@ -146,4 +146,4 @@ Audio never leaves the device. No network permission is requested.
 
 ## License
 
-Add a license file of your choice.
+MIT
