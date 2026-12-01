@@ -1,0 +1,145 @@
+package com.voicegate
+
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+/** 2nd-order Butterworth high-pass (80 Hz). Kills rumble, wind, handling thumps before VAD. */
+class HighPass(fc: Double = 80.0, fs: Double = 16000.0) {
+    private val b0: Double
+    private val b1: Double
+    private val b2: Double
+    private val a1: Double
+    private val a2: Double
+    private var x1 = 0.0
+    private var x2 = 0.0
+    private var y1 = 0.0
+    private var y2 = 0.0
+
+    init {
+        val w0 = 2.0 * Math.PI * fc / fs
+        val cw = cos(w0)
+        val alpha = sin(w0) / (2.0 * 0.70710678)
+        val a0 = 1.0 + alpha
+        b0 = (1.0 + cw) / 2.0 / a0
+        b1 = -(1.0 + cw) / a0
+        b2 = b0
+        a1 = -2.0 * cw / a0
+        a2 = (1.0 - alpha) / a0
+    }
+
+    fun reset() {
+        x1 = 0.0; x2 = 0.0; y1 = 0.0; y2 = 0.0
+    }
+
+    /** src: 16-bit PCM. dst: filtered, normalized -1..1. */
+    fun process(src: ShortArray, dst: FloatArray) {
+        for (i in src.indices) {
+            val x = src[i] / 32768.0
+            val y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            x2 = x1; x1 = x
+            y2 = y1; y1 = y
+            dst[i] = y.toFloat()
+        }
+    }
+}
+
+/**
+ * Decides when speech starts / ends. Pure logic, no Android.
+ *
+ * START: >= needVoiced voiced frames inside last 8 frames (256 ms).
+ *        voiced = Silero prob >= startThreshold AND frame louder than adaptive noise floor.
+ *        Short barks / clicks / door slams never reach needVoiced -> nothing written.
+ * END:   smoothed prob below endThreshold for hang time.
+ *        Hang is dynamic: longer speech -> longer tolerance for pauses (450..1250 ms).
+ */
+class SpeechGate(sensitivity: Int) {
+
+    enum class Event { NONE, START, END }
+
+    private companion object {
+        const val WINDOW = 8
+        const val MIN_ABS_DB = -65f
+    }
+
+    private val s = (sensitivity / 100f).coerceIn(0f, 1f)
+
+    /** Strict (0) = 0.78 ... Sensitive (100) = 0.40 */
+    val startThreshold: Float = mix(0.78f, 0.40f, s)
+    private val endThreshold = max(0.15f, startThreshold - 0.20f)
+    private val needVoiced = mix(5f, 3f, s).roundToInt()
+    private val marginDb = mix(8f, 3f, s)
+
+    private val hist = BooleanArray(WINDOW)
+    private var histPos = 0
+    private var voicedCount = 0
+    private var silentFrames = 0
+    private var framesSinceStart = 0
+
+    var recording = false
+        private set
+    var smooth = 0f
+        private set
+    var noiseFloorDb = -65f
+        private set
+
+    /** True while recording and the last frames look like silence (candidates for tail trimming). */
+    val inSilence: Boolean get() = recording && smooth < endThreshold
+
+    fun reset() {
+        hist.fill(false)
+        histPos = 0
+        voicedCount = 0
+        silentFrames = 0
+        framesSinceStart = 0
+        smooth = 0f
+        recording = false
+    }
+
+    /** @param prob Silero probability. @param db frame RMS in dBFS (high-passed signal). */
+    fun process(prob: Float, db: Float): Event {
+        smooth += 0.4f * (prob - smooth)
+
+        if (!recording) {
+            // learn noise floor from clearly non-speech frames: falls fast, rises slowly (~16 s)
+            if (prob < 0.15f) {
+                val k = if (db < noiseFloorDb) 0.2f else 0.002f
+                noiseFloorDb = (noiseFloorDb + k * (db - noiseFloorDb)).coerceIn(-80f, -35f)
+            }
+            val loudEnough = db > MIN_ABS_DB && (db >= noiseFloorDb + marginDb || prob >= 0.9f)
+            val voiced = prob >= startThreshold && loudEnough
+
+            if (hist[histPos]) voicedCount--
+            hist[histPos] = voiced
+            if (voiced) voicedCount++
+            histPos = (histPos + 1) % WINDOW
+
+            if (voicedCount >= needVoiced) {
+                recording = true
+                silentFrames = 0
+                framesSinceStart = 0
+                hist.fill(false)
+                voicedCount = 0
+                return Event.START
+            }
+            return Event.NONE
+        }
+
+        framesSinceStart++
+        if (smooth < endThreshold) silentFrames++ else silentFrames = 0
+        if (silentFrames * Cfg.FRAME_MS >= hangMs()) {
+            recording = false
+            silentFrames = 0
+            smooth = 0f
+            return Event.END
+        }
+        return Event.NONE
+    }
+
+    private fun hangMs(): Int =
+        (450 + min(framesSinceStart * Cfg.FRAME_MS, 8000) * 0.1f).toInt()
+
+    private fun mix(a: Float, b: Float, t: Float) = a + (b - a) * t
+}

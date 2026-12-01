@@ -1,0 +1,1 @@
+<resources><style name='Theme.VoiceGate' parent='@android:style/Theme.Material.NoActionBar'><item name='android:windowBackground'>@drawable/splash_layer</item><item name='android:colorBackground'>#121212</item><item name='android:statusBarColor'>#121212</item><item name='android:navigationBarColor'>#121212</item></style></resources>
