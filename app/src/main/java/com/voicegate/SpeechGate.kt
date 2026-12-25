@@ -6,7 +6,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-/** 2nd-order Butterworth high-pass (80 Hz). Kills rumble, wind, handling thumps before VAD. */
+/** 2nd-order Butterworth high-pass (80 Hz). Kills rumble, wind, DC offset, handling thumps. */
 class HighPass(fc: Double = 80.0, fs: Double = 16000.0) {
     private val b0: Double
     private val b1: Double
@@ -42,6 +42,22 @@ class HighPass(fc: Double = 80.0, fs: Double = 16000.0) {
             x2 = x1; x1 = x
             y2 = y1; y1 = y
             dst[i] = y.toFloat()
+        }
+    }
+
+    /**
+     * Single-pass high-pass producing both normalized float samples (for VAD)
+     * and cleaned 16-bit PCM samples (for PreRollBuffer, AutoGain, and encoder).
+     */
+    fun processToShort(src: ShortArray, dstFloat: FloatArray, dstShort: ShortArray) {
+        for (i in src.indices) {
+            val x = src[i] / 32768.0
+            val y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            x2 = x1; x1 = x
+            y2 = y1; y1 = y
+            val yf = y.toFloat()
+            dstFloat[i] = yf
+            dstShort[i] = (yf * 32768f).coerceIn(-32768f, 32767f).toInt().toShort()
         }
     }
 }
@@ -85,6 +101,10 @@ class SpeechGate(sensitivity: Int) {
     var noiseFloorDb = -65f
         private set
 
+    /** True if the most recently processed frame looked like active speech (used to gate AutoGain). */
+    var lastFrameVoiced = false
+        private set
+
     /** True while recording and the last frames look like silence (candidates for tail trimming). */
     val inSilence: Boolean get() = recording && smooth < endThreshold
 
@@ -96,6 +116,7 @@ class SpeechGate(sensitivity: Int) {
         framesSinceStart = 0
         smooth = 0f
         recording = false
+        lastFrameVoiced = false
     }
 
     /** @param prob Silero probability. @param db frame RMS in dBFS (high-passed signal). */
@@ -110,6 +131,7 @@ class SpeechGate(sensitivity: Int) {
             }
             val loudEnough = db > MIN_ABS_DB && (db >= noiseFloorDb + marginDb || prob >= 0.9f)
             val voiced = prob >= startThreshold && loudEnough
+            lastFrameVoiced = voiced
 
             if (hist[histPos]) voicedCount--
             hist[histPos] = voiced
@@ -128,11 +150,16 @@ class SpeechGate(sensitivity: Int) {
         }
 
         framesSinceStart++
+        // While recording, mark frames voiced when smoothed probability is above endThreshold
+        // (and above absolute floor), so AutoGain freezes during brief inter-word pauses.
+        lastFrameVoiced = (prob >= endThreshold || smooth >= endThreshold) && db > MIN_ABS_DB
+
         if (smooth < endThreshold) silentFrames++ else silentFrames = 0
         if (silentFrames * Cfg.FRAME_MS >= hangMs()) {
             recording = false
             silentFrames = 0
             smooth = 0f
+            lastFrameVoiced = false
             return Event.END
         }
         return Event.NONE

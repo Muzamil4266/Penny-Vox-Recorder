@@ -7,10 +7,10 @@ import kotlin.math.pow
 import kotlin.math.sqrt
 
 /**
- * Loudness booster for saved audio. VAD still sees untouched signal.
- * Target speech level -16 dBFS. Up to +24 dB. Gain rises slowly, drops fast.
- * Per-frame peak limit: never clips. Gain ramped inside frame: no clicks.
- * Returned buffer is reused: encode it before next call.
+ * Loudness booster for saved audio with peak limiting.
+ *
+ * When [isVoiced] is false (pauses between words inside a speech segment), gain
+ * adaptation freezes so background hiss / room tone is not pumped up toward maxGainDb.
  */
 class AutoGain(private val targetDb: Float = -16f, private val maxGainDb: Float = 24f) {
 
@@ -18,7 +18,7 @@ class AutoGain(private val targetDb: Float = -16f, private val maxGainDb: Float 
     private var lastGain = lin(gainDb)
     private val out = ShortArray(SileroVad.FRAME)
 
-    fun process(src: ShortArray): ShortArray {
+    fun process(src: ShortArray, isVoiced: Boolean = true): ShortArray {
         var sum = 0.0
         var peak = 0
         for (s in src) {
@@ -29,11 +29,13 @@ class AutoGain(private val targetDb: Float = -16f, private val maxGainDb: Float 
         val rms = sqrt(sum / src.size) / 32768.0
         val db = if (rms < 1e-5) -100f else (20 * log10(rms)).toFloat()
 
-        if (db > -50f) {                                   // only learn from audible frames
+        // Only adapt gain on actual voiced speech frames above floor to avoid pumping pauses
+        if (isVoiced && db > -50f) {
             val desired = (targetDb - db).coerceIn(0f, maxGainDb)
             val k = if (desired < gainDb) 0.3f else 0.03f
             gainDb += k * (desired - gainDb)
         }
+
         var g = lin(gainDb)
         if (peak > 0) g = min(g, 31000f / peak)
 

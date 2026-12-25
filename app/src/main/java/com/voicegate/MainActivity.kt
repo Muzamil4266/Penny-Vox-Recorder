@@ -34,6 +34,24 @@ import java.util.Locale
 
 class MainActivity : Activity() {
 
+    private object Palette {
+        val bg = 0xFF090D16.toInt()
+        val card = 0xFF111827.toInt()
+        val cardSubtle = 0xFF0E1525.toInt()
+        val stroke = 0xFF1F2937.toInt()
+        val textPrimary = 0xFFF8FAFC.toInt()
+        val textSecondary = 0xFF94A3B8.toInt()
+        val textMuted = 0xFF64748B.toInt()
+        val green = 0xFF22C55E.toInt()
+        val greenSoft = 0x2422C55E
+        val orange = 0xFFF97316.toInt()
+        val blue = 0xFF38BDF8.toInt()
+        val yellow = 0xFFEAB308.toInt()
+        val red = 0xFFEF4444.toInt()
+        val redSoft = 0x1FEF4444
+        val neutralSoft = 0xFF1E293B.toInt()
+    }
+
     data class RecItem(
         val uri: Uri,
         val name: String,
@@ -46,13 +64,18 @@ class MainActivity : Activity() {
     private class RowViews(val btn: Button, val box: View, val seek: SeekBar, val time: TextView)
 
     private val handler = Handler(Looper.getMainLooper())
+    private lateinit var badgeDot: View
+    private lateinit var badgeWrap: LinearLayout
     private lateinit var tvBadge: TextView
+    private lateinit var tvTimer: TextView
+    private lateinit var tvSegCount: TextView
     private lateinit var tvDb: TextView
     private lateinit var tvProb: TextView
-    private lateinit var tvInfo: TextView
+    private lateinit var tvNotice: TextView
     private lateinit var meterDb: LevelMeterView
     private lateinit var meterProb: LevelMeterView
     private lateinit var btnRec: Button
+    private lateinit var tvListHeader: TextView
     private lateinit var listBox: LinearLayout
     private lateinit var tvEmpty: TextView
 
@@ -88,6 +111,8 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.statusBarColor = Palette.bg
+        window.navigationBarColor = Palette.bg
         buildUi()
         requestPerms()
         RecorderService.ensureChannel(this)
@@ -97,9 +122,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        handler.post(ticker)          // only ticks while visible: no background battery drain
+        handler.post(ticker)
         loadRecordings()
-        // step 2 of first-run setup: DND access, after battery step is done
         if (Prefs.setupAsked(this) && !Prefs.dndAsked(this) &&
             Prefs.dndWhileRecording(this) && !DndController.hasAccess(this)
         ) {
@@ -118,7 +142,6 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    /** If process was killed mid-recording, DND would stay on forever. Undo it. */
     private fun restoreStuckDnd() {
         val prev = Prefs.dndPrev(this)
         if (!Status.running && prev != -1) {
@@ -127,7 +150,6 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Defaults are DND on + battery Unrestricted. Both need user approval once. */
     private fun firstRunSetup() {
         if (Prefs.setupAsked(this)) return
         AlertDialog.Builder(this)
@@ -148,119 +170,167 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------ UI build
 
     private fun buildUi() {
-        val bg = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(0xFF0B1220.toInt(), 0xFF0F172A.toInt(), 0xFF111827.toInt())
-        )
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = bg
+            setBackgroundColor(Palette.bg)
         }
 
+        // ---- Top bar
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(20), dp(20), dp(20), dp(10))
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), dp(18), dp(20), dp(12))
         }
         val title = TextView(this).apply {
             text = "Penny Vox"
-            setTextColor(Color.WHITE)
-            textSize = 22f
-            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Palette.textPrimary)
+            textSize = 21f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        badgeDot = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(6) }
+            background = roundedBg(Palette.textMuted, 8)
         }
         tvBadge = TextView(this).apply {
             text = "IDLE"
-            setTextColor(0xFF0B1220.toInt())
-            textSize = 11f
+            setTextColor(Palette.textSecondary)
+            textSize = 10.5f
+            letterSpacing = 0.06f
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            background = roundedBg(0xFF94A3B8.toInt(), 20)
         }
-        val settingsBtn = pill("Settings", 0xFF1E293B.toInt(), stroke = 0x33FFFFFF).apply {
+        badgeWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = roundedBg(Palette.card, 20, stroke = Palette.stroke)
+            addView(badgeDot)
+            addView(tvBadge)
+        }
+
+        val settingsBtn = pill("Settings", Palette.card, Palette.textPrimary, stroke = Palette.stroke).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { leftMargin = dp(8) }
             setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
         }
         header.addView(title)
-        header.addView(tvBadge)
+        header.addView(badgeWrap)
         header.addView(settingsBtn)
         root.addView(header)
 
-        val metersCard = card()
+        // ---- Hero Recorder Card
+        val heroCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(16))
+            background = roundedBg(Palette.card, 20, stroke = Palette.stroke)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(dp(20), dp(4), dp(20), dp(14)) }
+        }
+
+        // Clean stats header: duration + segments
+        val statsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            setPadding(0, 0, 0, dp(16))
+        }
+        tvTimer = TextView(this).apply {
+            text = "0:00"
+            setTextColor(Palette.textPrimary)
+            textSize = 34f
+            fontFeatureSettings = "tnum"
+            setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        tvSegCount = TextView(this).apply {
+            text = "0 segments"
+            setTextColor(Palette.textSecondary)
+            textSize = 12.5f
+            setPadding(0, 0, 0, dp(5))
+        }
+        statsRow.addView(tvTimer)
+        statsRow.addView(tvSegCount)
+        heroCard.addView(statsRow)
+
         val rowProb = meterRow("Human speech", true)
         meterProb = rowProb.second
+        val divider = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(10))
+        }
         val rowDb = meterRow("Microphone level", false)
         meterDb = rowDb.second
-        metersCard.addView(rowProb.first)
-        metersCard.addView(rowDb.first)
-        root.addView(metersCard)
+        heroCard.addView(rowProb.first)
+        heroCard.addView(divider)
+        heroCard.addView(rowDb.first)
 
-        tvInfo = TextView(this).apply {
-            setTextColor(0xFF94A3B8.toInt())
-            textSize = 12f
-            setPadding(dp(20), dp(8), dp(20), dp(4))
+        // Contextual notice (only visible on error or after an export)
+        tvNotice = TextView(this).apply {
+            setTextColor(Palette.textMuted)
+            textSize = 11.5f
+            visibility = View.GONE
+            setPadding(0, dp(12), 0, 0)
         }
-        root.addView(tvInfo)
+        heroCard.addView(tvNotice)
+        root.addView(heroCard)
 
+        // ---- Primary CTA
         btnRec = Button(this).apply {
             text = "Start Recording"
-            textSize = 16f
+            textSize = 15.5f
             isAllCaps = false
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            background = roundedBg(0xFF22C55E.toInt(), 30)
+            letterSpacing = 0.01f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            setTextColor(0xFF052E16.toInt())
+            background = roundedBg(Palette.green, 28)
             stateListAnimator = null
             setOnClickListener { toggleRecording() }
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(56)
-            ).apply { setMargins(dp(20), dp(8), dp(20), dp(16)) }
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(54)
+            ).apply { setMargins(dp(20), 0, dp(20), dp(22)) }
         }
         root.addView(btnRec)
 
-        root.addView(TextView(this).apply {
+        // ---- Recordings header
+        tvListHeader = TextView(this).apply {
             text = "Recordings"
-            setTextColor(Color.WHITE)
-            textSize = 16f
+            setTextColor(Palette.textSecondary)
+            textSize = 12f
+            letterSpacing = 0.06f
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(20), dp(4), dp(20), dp(8))
-        })
+            setPadding(dp(22), 0, dp(20), dp(10))
+        }
+        root.addView(tvListHeader)
 
+        // ---- Recordings list
         listBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), 0, dp(16), dp(24))
+            setPadding(dp(20), 0, dp(20), dp(28))
         }
         root.addView(ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             addView(listBox)
         })
 
         tvEmpty = TextView(this).apply {
-            text = "No recordings yet.\nTap Start Recording. Speech is saved here automatically."
-            setTextColor(0xFF64748B.toInt())
-            textSize = 14f
+            text = "No recordings yet\nSpeech clips will appear here automatically."
+            setTextColor(Palette.textMuted)
+            textSize = 13.5f
             gravity = Gravity.CENTER
-            setPadding(dp(20), dp(40), dp(20), dp(40))
+            setLineSpacing(dp(4).toFloat(), 1f)
+            background = roundedBg(Palette.cardSubtle, 16, stroke = Palette.stroke)
+            setPadding(dp(24), dp(36), dp(24), dp(36))
         }
         listBox.addView(tvEmpty)
 
         setContentView(root)
     }
 
-    private fun card(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(16), dp(12), dp(16), dp(12))
-        background = roundedBg(0x1AFFFFFF, 20, stroke = 0x22FFFFFF)
-        layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { setMargins(dp(20), dp(8), dp(20), dp(4)) }
-    }
-
     private fun meterRow(label: String, isProb: Boolean): Pair<LinearLayout, LevelMeterView> {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(6), 0, dp(6))
         }
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -268,27 +338,28 @@ class MainActivity : Activity() {
         }
         val lbl = TextView(this).apply {
             text = label
-            setTextColor(0xFFCBD5E1.toInt())
+            setTextColor(Palette.textSecondary)
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val valTv = TextView(this).apply {
-            setTextColor(Color.WHITE)
+            setTextColor(Palette.textPrimary)
             textSize = 12f
+            fontFeatureSettings = "tnum"
             setTypeface(typeface, Typeface.BOLD)
         }
         top.addView(lbl)
         top.addView(valTv)
         val meter = LevelMeterView(this).apply {
-            segmentCount = 32
+            segmentCount = 36
             if (isProb) {
-                gradient = intArrayOf(0xFF38BDF8.toInt(), 0xFF22C55E.toInt())
+                gradient = intArrayOf(Palette.blue, Palette.green)
                 markerFraction = Status.startThreshold
             } else {
-                gradient = intArrayOf(0xFF22C55E.toInt(), 0xFFEAB308.toInt(), 0xFFEF4444.toInt())
+                gradient = intArrayOf(Palette.green, Palette.yellow, Palette.red)
             }
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(14)
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(10)
             ).apply { topMargin = dp(6) }
         }
         row.addView(top)
@@ -297,16 +368,22 @@ class MainActivity : Activity() {
         return row to meter
     }
 
-    private fun pill(label: String, color: Int, stroke: Int? = null): Button = Button(this).apply {
+    private fun pill(
+        label: String,
+        bgColor: Int,
+        textColor: Int = Color.WHITE,
+        stroke: Int? = null
+    ): Button = Button(this).apply {
         text = label
         textSize = 12f
         isAllCaps = false
-        setTextColor(Color.WHITE)
-        background = roundedBg(color, 20, stroke)
+        setTypeface(typeface, Typeface.BOLD)
+        setTextColor(textColor)
+        background = roundedBg(bgColor, 18, stroke)
         stateListAnimator = null
         minWidth = 0; minimumWidth = 0
         minHeight = 0; minimumHeight = 0
-        setPadding(dp(14), dp(8), dp(14), dp(8))
+        setPadding(dp(14), dp(7), dp(14), dp(7))
     }
 
     private fun roundedBg(color: Int, radiusDp: Int, stroke: Int? = null): GradientDrawable =
@@ -332,7 +409,7 @@ class MainActivity : Activity() {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
                 need.add(Manifest.permission.POST_NOTIFICATIONS)
             if (checkSelfPermission(Manifest.permission.READ_MEDIA_AUDIO) != PackageManager.PERMISSION_GRANTED)
-                need.add(Manifest.permission.READ_MEDIA_AUDIO)     // lets list find recordings in any folder
+                need.add(Manifest.permission.READ_MEDIA_AUDIO)
         } else if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
             need.add(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
@@ -373,7 +450,7 @@ class MainActivity : Activity() {
     }
 
     private fun beginRecording() {
-        stopPlayback()   // speaker output would be heard by the VAD
+        stopPlayback()
         startForegroundService(Intent(this, RecorderService::class.java))
     }
 
@@ -395,8 +472,15 @@ class MainActivity : Activity() {
         val running = Status.running
         if (running != wasRunning) {
             wasRunning = running
-            btnRec.background = roundedBg(if (running) 0xFFEF4444.toInt() else 0xFF22C55E.toInt(), 30)
-            if (running) stopPlayback() else loadRecordings()
+            if (running) {
+                btnRec.background = roundedBg(Palette.red, 28)
+                btnRec.setTextColor(Color.WHITE)
+                stopPlayback()
+            } else {
+                btnRec.background = roundedBg(Palette.green, 28)
+                btnRec.setTextColor(0xFF052E16.toInt())
+                loadRecordings()
+            }
         }
 
         btnRec.put(
@@ -415,8 +499,10 @@ class MainActivity : Activity() {
         }
         if (label != badgeKey) {
             badgeKey = label
+            val col = badgeColor(label)
+            badgeDot.background = roundedBg(col, 8)
             tvBadge.text = label
-            tvBadge.background = roundedBg(badgeColor(label), 20)
+            tvBadge.setTextColor(if (label == "IDLE") Palette.textSecondary else col)
         }
 
         val prob = if (running) Status.prob.coerceIn(0f, 1f) else 0f
@@ -428,10 +514,25 @@ class MainActivity : Activity() {
         meterDb.setLevel((db + 80f) / 80f)
         tvDb.put(if (running) "${db.toInt()} dB" else "-- dB")
 
-        var info = "Segments: ${Status.segments}   •   Duration: ${fmtMs(Status.recordedMs)}"
-        if (Status.state.startsWith("ERROR")) info += "\n${Status.state}"
-        else if (Status.lastExport.isNotEmpty()) info += "\nSaved: ${Status.lastExport}"
-        tvInfo.put(info)
+        tvTimer.put(fmtMs(Status.recordedMs))
+        val segs = Status.segments
+        tvSegCount.put(if (segs == 1) "1 segment" else "$segs segments")
+
+        when {
+            Status.state.startsWith("ERROR") -> {
+                tvNotice.visibility = View.VISIBLE
+                tvNotice.setTextColor(Palette.red)
+                tvNotice.put(Status.state)
+            }
+            Status.lastExport.isNotEmpty() -> {
+                tvNotice.visibility = View.VISIBLE
+                tvNotice.setTextColor(Palette.textMuted)
+                tvNotice.put("Last saved: ${Status.lastExport}")
+            }
+            else -> {
+                tvNotice.visibility = View.GONE
+            }
+        }
 
         val mp = player
         val a = active
@@ -445,11 +546,11 @@ class MainActivity : Activity() {
     }
 
     private fun badgeColor(s: String): Int = when (s) {
-        "ERROR" -> 0xFFEF4444.toInt()
-        "MIC BUSY", "STARTING", "SAVING" -> 0xFFEAB308.toInt()
-        "RECORDING" -> 0xFFF97316.toInt()
-        "LISTENING" -> 0xFF38BDF8.toInt()
-        else -> 0xFF94A3B8.toInt()
+        "ERROR" -> Palette.red
+        "MIC BUSY", "STARTING", "SAVING" -> Palette.yellow
+        "RECORDING" -> Palette.orange
+        "LISTENING" -> Palette.blue
+        else -> Palette.textMuted
     }
 
     // ------------------------------------------------------------------ list
@@ -471,31 +572,23 @@ class MainActivity : Activity() {
         mime = c.getString(c.getColumnIndexOrThrow(MediaStore.Audio.Media.MIME_TYPE)) ?: "audio/mp4"
     )
 
-    /**
-     * Three sources, merged, de-duplicated:
-     * 1. every uri this app ever exported (registry): found even if moved / renamed
-     * 2. MediaStore by name pennyvox_*: any folder, any volume
-     * 3. app-private files whose export failed
-     */
     private fun queryItems(): List<RecItem> {
         val seen = HashSet<String>()
         val items = ArrayList<RecItem>()
         val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
 
-        // 1. registry
         for (s in Prefs.known(this)) {
             try {
                 contentResolver.query(Uri.parse(s), projection, null, null, null)?.use { c ->
                     if (c.moveToFirst()) {
                         if (seen.add(s)) items.add(cursorItem(c, Uri.parse(s)))
                     } else {
-                        Prefs.removeKnown(this, s)         // deleted outside app
+                        Prefs.removeKnown(this, s)
                     }
                 }
             } catch (_: Exception) {}
         }
 
-        // 2. name scan
         try {
             contentResolver.query(
                 collection, projection,
@@ -513,16 +606,23 @@ class MainActivity : Activity() {
             }
         } catch (_: Exception) {}
 
-        // 3. private leftovers; .json sidecars are not recordings
+        // Private leftovers; skip .json/.jsonl sidecars
         File(getExternalFilesDir(null), "recordings")
-            .listFiles { f -> f.isFile && f.extension != "json" && f.length() > 0 }
+            .listFiles { f -> f.isFile && f.extension !in setOf("json", "jsonl") && f.length() > 0 }
             ?.forEach { f ->
                 if (items.none { it.name == f.name }) {
                     items.add(
                         RecItem(
-                            uri = Uri.fromFile(f), name = f.name, sizeKb = f.length() / 1024,
-                            dateMs = f.lastModified(), durMs = 0,
-                            mime = if (f.extension == "m4a") "audio/mp4" else "audio/wav"
+                            uri = Uri.fromFile(f),
+                            name = f.name,
+                            sizeKb = f.length() / 1024,
+                            dateMs = f.lastModified(),
+                            durMs = 0,
+                            mime = when (f.extension) {
+                                "m4a" -> "audio/mp4"
+                                "aac" -> "audio/aac"
+                                else -> "audio/wav"
+                            }
                         )
                     )
                 }
@@ -534,8 +634,9 @@ class MainActivity : Activity() {
 
     private fun renderList(items: List<RecItem>) {
         if (playingUri != null && items.none { it.uri == playingUri }) stopPlayback()
-        active = null                       // views are rebuilt; buildRow rebinds the playing one
+        active = null
         listBox.removeAllViews()
+        tvListHeader.text = if (items.isEmpty()) "RECORDINGS" else "RECORDINGS  •  ${items.size}"
         if (items.isEmpty()) {
             listBox.addView(tvEmpty)
             return
@@ -546,57 +647,71 @@ class MainActivity : Activity() {
     private fun buildRow(item: RecItem): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = roundedBg(0x14FFFFFF, 16, stroke = 0x22FFFFFF)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = roundedBg(Palette.card, 16, stroke = Palette.stroke)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(10) }
         }
-        // full width text: name and details wrap onto as many lines as needed
-        val name = TextView(this).apply {
-            text = item.name
-            setTextColor(Color.WHITE)
-            textSize = 14f
-            setTypeface(typeface, Typeface.BOLD)
-        }
-        val sub = TextView(this).apply {
-            val date = SimpleDateFormat("MMM d, yyyy HH:mm", Locale.getDefault()).format(Date(item.dateMs))
-            val ext = item.name.substringAfterLast('.', "").uppercase()
-            text = buildString {
-                append(date).append("  •  ").append(fmtSize(item.sizeKb))
-                if (item.durMs > 0) append("  •  ").append(fmtMs(item.durMs))
-                if (ext.isNotEmpty()) append("  •  ").append(ext)
-            }
-            setTextColor(0xFF94A3B8.toInt())
-            textSize = 11f
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
 
-        val playBtn = pill("Play", 0xFF22C55E.toInt())
-        val delBtn = pill("Delete", 0xFFEF4444.toInt()).apply {
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(12)
+            }
+        }
+
+        val displayTitle = SimpleDateFormat("MMM d, yyyy  •  HH:mm", Locale.getDefault())
+            .format(Date(item.dateMs))
+        val name = TextView(this).apply {
+            text = displayTitle
+            setTextColor(Palette.textPrimary)
+            textSize = 14.5f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+        }
+        val sub = TextView(this).apply {
+            val ext = item.name.substringAfterLast('.', "").uppercase()
+            text = buildString {
+                if (item.durMs > 0) append(fmtMs(item.durMs)).append("  ·  ")
+                append(fmtSize(item.sizeKb))
+                if (ext.isNotEmpty()) append("  ·  ").append(ext)
+            }
+            setTextColor(Palette.textSecondary)
+            textSize = 12f
+            setPadding(0, dp(2), 0, 0)
+        }
+        textCol.addView(name)
+        textCol.addView(sub)
+
+        val playBtn = pill("Play", Palette.greenSoft, Palette.green)
+        val delBtn = pill("Delete", Palette.redSoft, Palette.red).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { leftMargin = dp(8) }
         }
-        val btns = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
-            addView(playBtn)
-            addView(delBtn)
-        }
+
+        topRow.addView(textCol)
+        topRow.addView(playBtn)
+        topRow.addView(delBtn)
 
         val seek = SeekBar(this).apply {
-            val green = ColorStateList.valueOf(0xFF22C55E.toInt())
-            progressTintList = green
-            thumbTintList = green
-            progressBackgroundTintList = ColorStateList.valueOf(0x33FFFFFF)
+            val greenTint = ColorStateList.valueOf(Palette.green)
+            progressTintList = greenTint
+            thumbTintList = greenTint
+            progressBackgroundTintList = ColorStateList.valueOf(Palette.neutralSoft)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val time = TextView(this).apply {
-            setTextColor(0xFF94A3B8.toInt())
-            textSize = 11f
+            setTextColor(Palette.textSecondary)
+            textSize = 11.5f
+            fontFeatureSettings = "tnum"
             text = "0:00 / ${fmtMs(item.durMs)}"
+            setPadding(dp(8), 0, 0, 0)
         }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -604,7 +719,7 @@ class MainActivity : Activity() {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
+            ).apply { topMargin = dp(10) }
             addView(seek)
             addView(time)
         }
@@ -622,13 +737,11 @@ class MainActivity : Activity() {
         playBtn.setOnClickListener { togglePlay(item, rv) }
         delBtn.setOnClickListener { confirmDelete(item) }
 
-        row.addView(name)
-        row.addView(sub)
-        row.addView(btns)
+        row.addView(topRow)
         row.addView(box)
 
         val mp = player
-        if (mp != null && playingUri == item.uri) {       // list reloaded while playing: rebind
+        if (mp != null && playingUri == item.uri) {
             active = rv
             box.visibility = View.VISIBLE
             seek.max = mp.duration.coerceAtLeast(1)
@@ -645,7 +758,7 @@ class MainActivity : Activity() {
             return
         }
         val cur = player
-        if (cur != null && playingUri == item.uri) {       // same item: pause / resume
+        if (cur != null && playingUri == item.uri) {
             try {
                 if (cur.isPlaying) { cur.pause(); rv.btn.text = "Play" }
                 else { cur.start(); rv.btn.text = "Pause" }
@@ -663,7 +776,6 @@ class MainActivity : Activity() {
                     .build()
             )
             if (item.uri.scheme == "file") {
-                // MediaPlayer runs in another process and cannot open Android/data paths: pass an fd we opened
                 val f = File(item.uri.path!!)
                 if (!f.exists()) {
                     mp.release()
@@ -719,12 +831,13 @@ class MainActivity : Activity() {
     }
 
     private fun doDelete(item: RecItem) {
-        if (playingUri == item.uri) stopPlayback()        // release file before delete
+        if (playingUri == item.uri) stopPlayback()
         try {
             if (item.uri.scheme == "file") {
                 val f = File(item.uri.path!!)
                 f.delete()
                 File(f.parentFile, f.nameWithoutExtension + ".json").delete()
+                File(f.parentFile, f.nameWithoutExtension + ".jsonl").delete()
             } else {
                 contentResolver.delete(item.uri, null, null)
                 deleteSidecar(item.name)
@@ -732,11 +845,11 @@ class MainActivity : Activity() {
             Prefs.removeKnown(this, item.uri.toString())
             toast("Deleted")
             loadRecordings()
-        } catch (e: RecoverableSecurityException) {       // file made by another install: ask user
+        } catch (e: RecoverableSecurityException) {
             pendingDelete = item
             startIntentSenderForResult(e.userAction.actionIntent.intentSender, reqDelete, null, 0, 0, 0)
         } catch (e: SecurityException) {
-            if (Build.VERSION.SDK_INT >= 30) {            // Android 11+: system delete dialog
+            if (Build.VERSION.SDK_INT >= 30) {
                 pendingDelete = item
                 val pi = MediaStore.createDeleteRequest(contentResolver, listOf(item.uri))
                 startIntentSenderForResult(pi.intentSender, reqDelete, null, 0, 0, 0)

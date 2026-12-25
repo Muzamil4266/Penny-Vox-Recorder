@@ -23,11 +23,17 @@ import android.util.TypedValue
 import android.widget.RemoteViews
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileWriter
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.sqrt
@@ -53,6 +59,8 @@ object Cfg {
     const val VAD_RESET_FRAMES = 1875         // reset VAD state every ~60 s of listening
     const val ROTATE_MS = 30L * 60 * 1000     // new file every 30 min of recorded audio
     const val MIN_FREE_BYTES = 50L * 1024 * 1024
+    const val FRAME_POOL_SIZE = 256           // ~8 s of pooled 512-sample frames
+    const val MAX_REC_RETRIES = 3             // bounded retries for transient mic/codec errors
 }
 
 class RecorderService : Service() {
@@ -60,6 +68,7 @@ class RecorderService : Service() {
     companion object {
         const val ACTION_STOP = "com.voicegate.STOP"
         const val CHANNEL = "voicegate_status"
+        const val ALERT_CHANNEL = "voicegate_alerts"
 
         /** DEFAULT importance, no sound / vibration: OEM lock screens hide LOW ("silent") notifications. */
         fun ensureChannel(c: Context) {
@@ -73,25 +82,58 @@ class RecorderService : Service() {
                     enableLights(false)
                 }
             )
+            nm.createNotificationChannel(
+                NotificationChannel(ALERT_CHANNEL, "Penny Vox alerts", NotificationManager.IMPORTANCE_HIGH).apply {
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                    setShowBadge(true)
+                }
+            )
         }
+
         private const val NOTIF_ID = 1
+        private const val NOTIF_ALERT_ID = 2
+        private const val WAKELOCK_TIMEOUT_MS = 12L * 60 * 60 * 1000L // 12 h safety cap
     }
 
-    private var worker: Thread? = null
-    @Volatile private var stopRequested = false   // loop exit flag. Status.running stays true until file is saved
-    private var wakeLock: PowerManager.WakeLock? = null
+    /** Commands passed from Stage A (Capture/VAD) -> Stage B (Encoder/Writer). */
+    private sealed class WriteCmd {
+        class BeginSeg(val wallStart: Long, val preRollFrames: Int) : WriteCmd()
+        class Frame(val pcm: ShortArray, val voiced: Boolean) : WriteCmd()
+        object EndSeg : WriteCmd()
+        object Rotate : WriteCmd()
+        object Shutdown : WriteCmd()
+    }
 
+    /** Completed recording handed from Stage B -> Stage C (Finalizer/Exporter). */
+    private class ExportJob(
+        val mediaFile: File,
+        val jsonlFile: File,
+        val isAac: Boolean,
+        val frameCount: Long,
+        val segCount: Int
+    )
+
+    private var captureThread: Thread? = null
+    @Volatile private var userStop = false
+    @Volatile private var stopRequested = false
+    private var wakeLock: PowerManager.WakeLock? = null
     private var lastNotifKey = ""
 
-    private class Seg(val wallStart: Long, val fileStartMs: Long, var durationMs: Long = 0)
+    // Track active staging files so the crash-recovery sweep never touches them
+    @Volatile private var activeBaseName: String? = null
+
+    private val exporter = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "voicegate-export").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            userStop = true
             stopRequested = true
             Prefs.setWant(this, false)
-            if (worker == null) {
+            if (captureThread == null) {
                 Status.running = false
                 releaseDnd()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -99,28 +141,42 @@ class RecorderService : Service() {
             }
             return START_NOT_STICKY
         }
-        if (intent == null && !Prefs.want(this)) {        // system restart, but user had stopped
+        if (intent == null && !Prefs.want(this)) { // system restart, but user had stopped
             stopSelf()
             return START_NOT_STICKY
         }
         try {
             startForeground(NOTIF_ID, buildNotification("STARTING"), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } catch (e: Exception) {                          // Android may block mic start from background
+        } catch (e: Exception) { // Android 12+ may block mic FGS start from background
             Prefs.setWant(this, false)
+            postAlertNotification(
+                "Recording stopped unexpectedly",
+                "Android blocked microphone restart in the background. Tap to open Penny Vox."
+            )
             stopSelf()
             return START_NOT_STICKY
         }
-        Prefs.setWant(this, true)                         // survives kill: used for auto-restart
-        if (worker == null) {
+
+        // Clear any previous unexpected-stop alert now that we are actively starting
+        runCatching { getSystemService(NotificationManager::class.java).cancel(NOTIF_ALERT_ID) }
+        Prefs.setWant(this, true)
+
+        if (captureThread == null) {
+            userStop = false
             stopRequested = false
             Status.running = true
             Status.state = "STARTING"
             enableDnd()
             val pm = getSystemService(POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "voicegate:rec").apply { acquire() }
-            worker = Thread({ loop() }, "voicegate-loop").also { it.start() }
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "voicegate:rec").apply {
+                acquire(WAKELOCK_TIMEOUT_MS)
+            }
+            captureThread = Thread({ runPipeline() }, "voicegate-capture").also {
+                it.priority = Thread.MAX_PRIORITY - 1
+                it.start()
+            }
         }
-        return START_STICKY                               // system restarts service if it is killed
+        return START_STICKY
     }
 
     /** Lock screen status: updates on pause <-> recording flips, segment count, each minute. */
@@ -135,6 +191,7 @@ class RecorderService : Service() {
     }
 
     override fun onDestroy() {
+        userStop = true
         stopRequested = true
         super.onDestroy()
     }
@@ -144,7 +201,7 @@ class RecorderService : Service() {
     private fun enableDnd() {
         if (!Prefs.dndWhileRecording(this)) return
         val prev = DndController.enable(this)
-        if (prev != null) Prefs.setDndPrev(this, prev)   // persisted: survives process kill
+        if (prev != null) Prefs.setDndPrev(this, prev)
     }
 
     private fun releaseDnd() {
@@ -155,151 +212,490 @@ class RecorderService : Service() {
         }
     }
 
-    // ------------------------------------------------------------------ main loop
+    // ------------------------------------------------------------------ 3-stage pipeline
 
-    private fun loop() {
+    private fun runPipeline() {
         val codec = Prefs.codec(this)
         val bitrate = Prefs.bitrateKbps(this)
+        val sensitivity = Prefs.sensitivity(this)
         val recDir = File(getExternalFilesDir(null), "recordings").apply { mkdirs() }
 
-        var vad: SileroVad? = null
-        var rec: AudioRecord? = null
-        var out: Output? = null
+        // Fixed pool of reusable frames (zero per-frame heap allocation)
+        val pool = ArrayBlockingQueue<ShortArray>(Cfg.FRAME_POOL_SIZE)
+        repeat(Cfg.FRAME_POOL_SIZE) { pool.offer(ShortArray(SileroVad.FRAME)) }
 
+        val writeQueue = LinkedBlockingQueue<WriteCmd>(Cfg.FRAME_POOL_SIZE * 2)
+        val writerThread = Thread({ runWriter(recDir, codec, bitrate, pool, writeQueue) }, "voicegate-writer").also {
+            it.start()
+        }
+
+        // Sweep any orphaned files left over from a previous crash on the background exporter
+        exporter.submit { recoverOrphans(recDir) }
+
+        var vad: SileroVad? = null
         Status.segments = 0
         Status.recordedMs = 0
         Status.micTaken = false
 
+        var fatalError: String? = null
         try {
             vad = SileroVad(this)
-            val r = createRecorder()
-            if (r == null) {
-                Status.state = "ERROR: mic init failed"
-                return
-            }
-            rec = r
-            r.registerAudioRecordingCallback(mainExecutor, object : AudioManager.AudioRecordingCallback() {
-                override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
-                    Status.micTaken = configs.any {
-                        it.clientAudioSessionId == r.audioSessionId && it.isClientSilenced
-                    }
-                }
-            })
-
-            val gate = SpeechGate(Prefs.sensitivity(this))
+            val gate = SpeechGate(sensitivity)
             Status.startThreshold = gate.startThreshold
             val hp = HighPass()
             val ring = PreRollBuffer(Cfg.PRE_ROLL_FRAMES, SileroVad.FRAME)
-            val pending = ArrayDeque<ShortArray>()      // silence frames held back, tail-trimmed on END
-            val frame = ShortArray(SileroVad.FRAME)
-            val filt = FloatArray(SileroVad.FRAME)
-            var o = Output(recDir, codec, bitrate).also { out = it }
-            var listenFrames = 0
-            var checkFrames = 0
+            val pending = ArrayDeque<Pair<ShortArray, Boolean>>()
 
-            r.startRecording()
-            Status.state = "LISTENING"
+            val rawFrame = ShortArray(SileroVad.FRAME)
+            val filtFloat = FloatArray(SileroVad.FRAME)
+            val filtShort = ShortArray(SileroVad.FRAME)
 
+            var retries = 0
             while (!stopRequested) {
-                var got = 0
-                while (got < SileroVad.FRAME && !stopRequested) {
-                    val n = r.read(frame, got, SileroVad.FRAME - got)
-                    if (n < 0) {
-                        Status.state = "ERROR: mic read $n"
-                        stopRequested = true
+                var rec: AudioRecord? = null
+                var callback: AudioManager.AudioRecordingCallback? = null
+                try {
+                    val r = createRecorder()
+                    if (r == null) {
+                        if (++retries <= Cfg.MAX_REC_RETRIES && !stopRequested) {
+                            Status.state = "STARTING"
+                            Thread.sleep(500L * retries)
+                            continue
+                        }
+                        fatalError = "ERROR: mic init failed"
                         break
                     }
-                    got += n
-                }
-                if (got < SileroVad.FRAME) break
-
-                Status.db = rmsDb(frame)
-                syncNotif()
-
-                if (Status.micTaken) {                  // other app holds mic: frames are zeros
-                    if (gate.recording) { flushTail(pending, o); o.endSeg() }
-                    gate.reset(); vad.reset(); hp.reset(); ring.clear(); pending.clear()
-                    Status.prob = 0f
-                    Status.state = "LISTENING"
-                    continue
-                }
-
-                hp.process(frame, filt)
-                val p = vad.process(filt)
-                Status.prob = p
-
-                when (gate.process(p, rmsDbF(filt))) {
-                    SpeechGate.Event.START -> {
-                        ring.add(frame)                  // current frame is part of the onset
-                        o.beginSeg(ring.count)
-                        ring.drain { o.write(it) }       // pre-roll first
-                        pending.clear()
-                        Status.state = "RECORDING"
-                    }
-                    SpeechGate.Event.END -> {
-                        pending.addLast(frame.copyOf())
-                        flushTail(pending, o)            // keep 256 ms, drop rest of silence
-                        o.endSeg()
-                        ring.clear(); vad.reset(); listenFrames = 0
-                        Status.state = "LISTENING"
-                    }
-                    SpeechGate.Event.NONE -> {
-                        if (gate.recording) {
-                            if (gate.inSilence) pending.addLast(frame.copyOf())
-                            else { flushAll(pending, o); o.write(frame) }
-                        } else {
-                            ring.add(frame)
-                            if (++listenFrames >= Cfg.VAD_RESET_FRAMES) { vad.reset(); listenFrames = 0 }
+                    rec = r
+                    callback = object : AudioManager.AudioRecordingCallback() {
+                        override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
+                            Status.micTaken = configs.any {
+                                it.clientAudioSessionId == r.audioSessionId && it.isClientSilenced
+                            }
                         }
                     }
-                }
+                    r.registerAudioRecordingCallback(mainExecutor, callback)
+                    r.startRecording()
+                    retries = 0
+                    Status.state = "LISTENING"
 
-                if (!gate.recording && o.durationMs >= Cfg.ROTATE_MS) {
-                    o.close()
-                    o = Output(recDir, codec, bitrate).also { out = it }
-                }
-                if (++checkFrames >= 940) {              // ~30 s
-                    checkFrames = 0
-                    if (recDir.usableSpace < Cfg.MIN_FREE_BYTES) {
-                        Status.state = "ERROR: storage almost full"
-                        stopRequested = true
+                    var listenFrames = 0
+                    var checkFrames = 0
+                    var segFramesWritten = 0L
+
+                    while (!stopRequested) {
+                        var got = 0
+                        while (got < SileroVad.FRAME && !stopRequested) {
+                            val n = r.read(rawFrame, got, SileroVad.FRAME - got)
+                            if (n < 0) {
+                                throw IOException("mic read error $n")
+                            }
+                            got += n
+                        }
+                        if (got < SileroVad.FRAME) break
+
+                        // Single-pass 80 Hz high-pass: feeds BOTH VAD and encoder/AutoGain
+                        hp.processToShort(rawFrame, filtFloat, filtShort)
+                        val db = rmsDbF(filtFloat)
+                        Status.db = db
+                        syncNotif()
+
+                        if (Status.micTaken) {
+                            if (gate.recording) {
+                                flushTail(pending, pool, writeQueue)
+                                writeQueue.offer(WriteCmd.EndSeg)
+                            }
+                            gate.reset(); vad.reset(); hp.reset(); ring.clear()
+                            drainPendingToPool(pending, pool)
+                            Status.prob = 0f
+                            Status.state = "LISTENING"
+                            continue
+                        }
+
+                        val p = vad.process(filtFloat)
+                        Status.prob = p
+
+                        when (gate.process(p, db)) {
+                            SpeechGate.Event.START -> {
+                                ring.add(filtShort)
+                                val preCount = ring.count
+                                val wallStart = System.currentTimeMillis() - preCount.toLong() * Cfg.FRAME_MS
+                                writeQueue.offer(WriteCmd.BeginSeg(wallStart, preCount))
+                                ring.drain { f ->
+                                    enqueueFrame(f, true, pool, writeQueue)
+                                    segFramesWritten++
+                                }
+                                drainPendingToPool(pending, pool)
+                                Status.state = "RECORDING"
+                            }
+                            SpeechGate.Event.END -> {
+                                val slot = borrowFrame(pool, filtShort)
+                                pending.addLast(slot to gate.lastFrameVoiced)
+                                segFramesWritten += flushTail(pending, pool, writeQueue)
+                                writeQueue.offer(WriteCmd.EndSeg)
+                                ring.clear(); vad.reset(); listenFrames = 0
+                                Status.state = "LISTENING"
+                            }
+                            SpeechGate.Event.NONE -> {
+                                if (gate.recording) {
+                                    if (gate.inSilence) {
+                                        val slot = borrowFrame(pool, filtShort)
+                                        pending.addLast(slot to gate.lastFrameVoiced)
+                                    } else {
+                                        segFramesWritten += flushAll(pending, pool, writeQueue)
+                                        enqueueFrame(filtShort, gate.lastFrameVoiced, pool, writeQueue)
+                                        segFramesWritten++
+                                    }
+                                } else {
+                                    ring.add(filtShort)
+                                    if (++listenFrames >= Cfg.VAD_RESET_FRAMES) {
+                                        vad.reset(); listenFrames = 0
+                                    }
+                                }
+                            }
+                        }
+
+                        // Gapless rotation: Stage A only sends a Rotate command; Stage B & C handle I/O
+                        if (!gate.recording && segFramesWritten * Cfg.FRAME_MS >= Cfg.ROTATE_MS) {
+                            writeQueue.offer(WriteCmd.Rotate)
+                            segFramesWritten = 0L
+                        }
+
+                        if (++checkFrames >= 940) { // ~30 s
+                            checkFrames = 0
+                            if (recDir.usableSpace < Cfg.MIN_FREE_BYTES) {
+                                fatalError = "ERROR: storage almost full"
+                                stopRequested = true
+                            }
+                        }
                     }
+
+                    if (gate.recording) {
+                        flushTail(pending, pool, writeQueue)
+                        writeQueue.offer(WriteCmd.EndSeg)
+                    }
+                    break
+                } catch (e: IOException) {
+                    if (gate.recording) {
+                        flushTail(pending, pool, writeQueue)
+                        writeQueue.offer(WriteCmd.EndSeg)
+                    }
+                    gate.reset(); vad.reset(); hp.reset(); ring.clear()
+                    drainPendingToPool(pending, pool)
+
+                    if (!stopRequested && ++retries <= Cfg.MAX_REC_RETRIES) {
+                        Status.state = "STARTING"
+                        runCatching { Thread.sleep(400L * retries) }
+                    } else {
+                        fatalError = "ERROR: ${e.message ?: "mic failure"}"
+                        break
+                    }
+                } finally {
+                    callback?.let { cb -> runCatching { rec?.unregisterAudioRecordingCallback(cb) } }
+                    runCatching { rec?.stop() }
+                    runCatching { rec?.release() }
                 }
             }
-            if (gate.recording) { flushTail(pending, o); o.endSeg() }
         } catch (t: Throwable) {
-            Status.state = "ERROR: ${t.javaClass.simpleName} ${t.message}"
+            fatalError = "ERROR: ${t.javaClass.simpleName} ${t.message}"
         } finally {
-            if (!Status.state.startsWith("ERROR")) Status.state = "SAVING"
-            runCatching { rec?.stop() }
-            runCatching { rec?.release() }
+            if (fatalError == null) Status.state = "SAVING" else Status.state = fatalError!!
             runCatching { vad?.close() }
-            runCatching { out?.close() }
-            if (!Status.state.startsWith("ERROR")) Status.state = "IDLE"
+
+            // Drain Stage B writer cleanly
+            writeQueue.offer(WriteCmd.Shutdown)
+            runCatching { writerThread.join(10_000) }
+
+            // Allow Stage C exporter to finish active export (bounded timeout)
+            exporter.shutdown()
+            runCatching { exporter.awaitTermination(30, TimeUnit.SECONDS) }
+
+            // Only clear `want` if user explicitly stopped or fatal error cannot be retried
+            if (userStop || fatalError != null) {
+                Prefs.setWant(this, false)
+            }
+
+            if (fatalError != null && !userStop) {
+                postAlertNotification("Penny Vox stopped", fatalError!!)
+            }
+
+            if (fatalError == null) Status.state = "IDLE"
             Status.running = false
             Status.prob = 0f
-            Prefs.setWant(this, false)
             releaseDnd()
             wakeLock?.let { if (it.isHeld) it.release() }
-            worker = null
+            captureThread = null
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
     }
 
-    private fun flushTail(pending: ArrayDeque<ShortArray>, o: Output) {
-        var n = 0
-        while (pending.isNotEmpty()) {
-            val f = pending.removeFirst()
-            if (n++ < Cfg.TAIL_FRAMES) o.write(f)
+    private fun borrowFrame(pool: ArrayBlockingQueue<ShortArray>, src: ShortArray): ShortArray {
+        val slot = pool.poll() ?: ShortArray(SileroVad.FRAME)
+        System.arraycopy(src, 0, slot, 0, SileroVad.FRAME)
+        return slot
+    }
+
+    private fun enqueueFrame(
+        src: ShortArray,
+        voiced: Boolean,
+        pool: ArrayBlockingQueue<ShortArray>,
+        q: LinkedBlockingQueue<WriteCmd>
+    ) {
+        val slot = borrowFrame(pool, src)
+        if (!q.offer(WriteCmd.Frame(slot, voiced))) {
+            // Queue full (extreme disk stall): return slot to pool rather than OOM
+            pool.offer(slot)
         }
     }
 
-    private fun flushAll(pending: ArrayDeque<ShortArray>, o: Output) {
-        while (pending.isNotEmpty()) o.write(pending.removeFirst())
+    private fun flushTail(
+        pending: ArrayDeque<Pair<ShortArray, Boolean>>,
+        pool: ArrayBlockingQueue<ShortArray>,
+        q: LinkedBlockingQueue<WriteCmd>
+    ): Long {
+        var kept = 0L
+        var n = 0
+        while (pending.isNotEmpty()) {
+            val (slot, voiced) = pending.removeFirst()
+            if (n++ < Cfg.TAIL_FRAMES) {
+                if (q.offer(WriteCmd.Frame(slot, voiced))) kept++ else pool.offer(slot)
+            } else {
+                pool.offer(slot)
+            }
+        }
+        return kept
     }
 
-    /** VOICE_RECOGNITION first, plain MIC fallback. */
+    private fun flushAll(
+        pending: ArrayDeque<Pair<ShortArray, Boolean>>,
+        pool: ArrayBlockingQueue<ShortArray>,
+        q: LinkedBlockingQueue<WriteCmd>
+    ): Long {
+        var sent = 0L
+        while (pending.isNotEmpty()) {
+            val (slot, voiced) = pending.removeFirst()
+            if (q.offer(WriteCmd.Frame(slot, voiced))) sent++ else pool.offer(slot)
+        }
+        return sent
+    }
+
+    private fun drainPendingToPool(
+        pending: ArrayDeque<Pair<ShortArray, Boolean>>,
+        pool: ArrayBlockingQueue<ShortArray>
+    ) {
+        while (pending.isNotEmpty()) pool.offer(pending.removeFirst().first)
+    }
+
+    // ------------------------------------------------------------------ Stage B: Encoder & Writer
+
+    private fun runWriter(
+        dir: File,
+        codec: String,
+        bitrate: Int,
+        pool: ArrayBlockingQueue<ShortArray>,
+        q: LinkedBlockingQueue<WriteCmd>
+    ) {
+        var out = Output(dir, codec, bitrate)
+        activeBaseName = out.baseName
+
+        while (true) {
+            val cmd = try {
+                q.take()
+            } catch (_: InterruptedException) {
+                break
+            }
+            when (cmd) {
+                is WriteCmd.BeginSeg -> out.beginSeg(cmd.wallStart)
+                is WriteCmd.Frame -> {
+                    out.write(cmd.pcm, cmd.voiced)
+                    pool.offer(cmd.pcm)
+                }
+                is WriteCmd.EndSeg -> out.endSeg()
+                is WriteCmd.Rotate -> {
+                    val job = out.finishForExport()
+                    if (job != null) exporter.submit { finalizeAndExport(job) }
+                    out = Output(dir, codec, bitrate)
+                    activeBaseName = out.baseName
+                }
+                is WriteCmd.Shutdown -> break
+            }
+        }
+
+        val finalJob = out.finishForExport()
+        activeBaseName = null
+        if (finalJob != null) exporter.submit { finalizeAndExport(finalJob) }
+    }
+
+    private inner class Output(dir: File, codec: String, bitrate: Int) {
+        val baseName = "pennyvox_${SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())}"
+        private val aac = codec == "aac"
+        private val media = File(dir, "$baseName.${if (aac) "aac" else "wav"}")
+        private val jsonl = File(dir, "$baseName.jsonl")
+        private val encoder: AudioEncoder =
+            if (aac) AacEncoder(media, Cfg.SAMPLE_RATE, bitrate) else WavEncoder(media, Cfg.SAMPLE_RATE)
+        private val gain = AutoGain()
+        private var jsonlWriter: BufferedWriter? = null
+
+        private var curWallStart = 0L
+        private var curFileStartMs = 0L
+        private var inSeg = false
+        private var segCount = 0
+        private var frames = 0L
+        private var closed = false
+
+        fun write(f: ShortArray, voiced: Boolean) {
+            encoder.encode(gain.process(f, voiced))
+            frames++
+            Status.recordedMs += Cfg.FRAME_MS
+        }
+
+        fun beginSeg(wallStart: Long) {
+            curWallStart = wallStart
+            curFileStartMs = frames * Cfg.FRAME_MS
+            inSeg = true
+        }
+
+        fun endSeg() {
+            if (!inSeg) return
+            inSeg = false
+            val durMs = frames * Cfg.FRAME_MS - curFileStartMs
+            segCount++
+            Status.segments += 1
+            appendJsonl(curWallStart, curFileStartMs, durMs, segCount)
+        }
+
+        private fun appendJsonl(wallStart: Long, fileStartMs: Long, durationMs: Long, index: Int) {
+            try {
+                val w = jsonlWriter ?: BufferedWriter(FileWriter(jsonl, true)).also { jsonlWriter = it }
+                val line = JSONObject().apply {
+                    put("index", index)
+                    put("fileStartMs", fileStartMs)
+                    put("durationMs", durationMs)
+                    put("wallStart", wallStart)
+                }.toString()
+                w.write(line)
+                w.newLine()
+                w.flush()
+            } catch (_: Exception) {}
+        }
+
+        fun finishForExport(): ExportJob? {
+            if (closed) return null
+            closed = true
+            endSeg()
+            runCatching { jsonlWriter?.flush() }
+            runCatching { jsonlWriter?.close() }
+            runCatching { encoder.finish() }
+
+            return if (segCount > 0 && frames > 0 && media.length() > 0) {
+                ExportJob(media, jsonl, aac, frames, segCount)
+            } else {
+                runCatching { media.delete() }
+                runCatching { jsonl.delete() }
+                null
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Stage C: Finalizer, Export & Recovery
+
+    private fun finalizeAndExport(job: ExportJob) {
+        val dir = job.mediaFile.parentFile ?: return
+        val base = job.mediaFile.nameWithoutExtension
+
+        val exportMedia: File
+        val exportMime: String
+        if (job.isAac) {
+            val m4a = File(dir, "$base.m4a")
+            val ok = AacEncoder.remuxAdtsToM4a(job.mediaFile, m4a)
+            if (ok && m4a.length() > 0) {
+                runCatching { job.mediaFile.delete() }
+                exportMedia = m4a
+                exportMime = "audio/mp4"
+            } else {
+                // Fallback: export raw ADTS .aac if remux somehow fails so audio is never lost
+                exportMedia = job.mediaFile
+                exportMime = "audio/aac"
+            }
+        } else {
+            exportMedia = job.mediaFile
+            exportMime = "audio/wav"
+        }
+
+        val finalJson = File(dir, "$base.json")
+        val hasJson = convertJsonlToJson(job.jsonlFile, finalJson, exportMedia.name)
+
+        if (export(exportMedia, exportMime, true)) {
+            Status.lastExport = exportMedia.name
+            runCatching { exportMedia.delete() }
+        }
+        if (hasJson && export(finalJson, "application/json", false)) {
+            runCatching { finalJson.delete() }
+            runCatching { job.jsonlFile.delete() }
+        }
+    }
+
+    /**
+     * Sweeps private staging dir for orphaned .aac / .wav / .jsonl files left by a previous crash,
+     * repairs headers or remuxes ADTS -> M4A, and exports them to MediaStore.
+     */
+    private fun recoverOrphans(dir: File) {
+        val files = dir.listFiles() ?: return
+        val active = activeBaseName
+        val bases = files
+            .filter { it.isFile && it.extension in setOf("aac", "wav") && it.length() > 64 }
+            .map { it.nameWithoutExtension }
+            .filter { it != active }
+            .distinct()
+
+        for (base in bases) {
+            val aac = File(dir, "$base.aac")
+            val wav = File(dir, "$base.wav")
+            val jsonl = File(dir, "$base.jsonl")
+            if (aac.exists()) {
+                val job = ExportJob(aac, jsonl, isAac = true, frameCount = 1, segCount = 1)
+                finalizeAndExport(job)
+            } else if (wav.exists()) {
+                if (WavWriter.repairHeader(wav, Cfg.SAMPLE_RATE)) {
+                    val job = ExportJob(wav, jsonl, isAac = false, frameCount = 1, segCount = 1)
+                    finalizeAndExport(job)
+                }
+            }
+        }
+    }
+
+    private fun convertJsonlToJson(jsonl: File, outJson: File, mediaName: String): Boolean {
+        if (!jsonl.exists() || jsonl.length() == 0L) return false
+        return try {
+            val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.US)
+            val arr = JSONArray()
+            jsonl.forEachLine { line ->
+                val trimmed = line.trim()
+                if (trimmed.isNotEmpty()) {
+                    val o = JSONObject(trimmed)
+                    arr.put(JSONObject().apply {
+                        put("index", o.optInt("index", arr.length() + 1))
+                        put("fileStartMs", o.optLong("fileStartMs", 0L))
+                        put("durationMs", o.optLong("durationMs", 0L))
+                        put("wallClockStart", iso.format(Date(o.optLong("wallStart", System.currentTimeMillis()))))
+                    })
+                }
+            }
+            if (arr.length() == 0) return false
+            val root = JSONObject().apply {
+                put("media", mediaName)
+                put("sampleRate", Cfg.SAMPLE_RATE)
+                put("segments", arr)
+            }
+            outJson.writeText(root.toString(2))
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // ------------------------------------------------------------------ helpers
+
     private fun createRecorder(): AudioRecord? {
         val minBuf = AudioRecord.getMinBufferSize(
             Cfg.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
@@ -318,101 +714,13 @@ class RecorderService : Service() {
         return null
     }
 
-    // ------------------------------------------------------------------ output file
-
-    /** One media file + one JSON sidecar. Exported to MediaStore on close. Saved ONLY if it has speech segment. */
-    private inner class Output(dir: File, codec: String, bitrate: Int) {
-        private val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        private val aac = codec == "aac"
-        private val media = File(dir, "pennyvox_$stamp.${if (aac) "m4a" else "wav"}")
-        private val json = File(dir, "pennyvox_$stamp.json")
-        private val encoder: AudioEncoder =
-            if (aac) AacEncoder(media, Cfg.SAMPLE_RATE, bitrate) else WavEncoder(media, Cfg.SAMPLE_RATE)
-        private val gain = AutoGain()
-        private val segs = ArrayList<Seg>()
-        private var cur: Seg? = null
-        private var frames = 0L
-        private var closed = false
-
-        val durationMs: Long get() = frames * Cfg.FRAME_MS
-
-        fun write(f: ShortArray) {
-            encoder.encode(gain.process(f))          // louder, limited, no clipping
-            frames++
-            Status.recordedMs += Cfg.FRAME_MS
-        }
-
-        fun beginSeg(preRollFrames: Int) {
-            cur = Seg(
-                wallStart = System.currentTimeMillis() - preRollFrames.toLong() * Cfg.FRAME_MS,
-                fileStartMs = frames * Cfg.FRAME_MS
-            )
-        }
-
-        fun endSeg() {
-            cur?.let {
-                it.durationMs = frames * Cfg.FRAME_MS - it.fileStartMs
-                segs.add(it)
-                Status.segments += 1
-            }
-            cur = null
-        }
-
-        fun close() {
-            if (closed) return
-            closed = true
-            endSeg()
-            runCatching { encoder.finish() }
-            if (segs.isNotEmpty() && frames > 0 && media.length() > 0) {
-                writeJson(json, media.name, segs)
-                if (export(media, encoder.mimeType, true)) {
-                    Status.lastExport = media.name
-                    media.delete()
-                }
-                if (export(json, "application/json", false)) json.delete()
-            } else {
-                media.delete()                       // no human speech: nothing saved
-                json.delete()
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------ helpers
-
-    private fun rmsDb(f: ShortArray): Float {
-        var sum = 0.0
-        for (s in f) sum += s.toDouble() * s
-        return toDb(sqrt(sum / f.size) / 32768.0)
-    }
-
     private fun rmsDbF(f: FloatArray): Float {
         var sum = 0.0
         for (s in f) sum += s.toDouble() * s
-        return toDb(sqrt(sum / f.size))
+        val rms = sqrt(sum / f.size)
+        return if (rms < 1e-5) -100f else (20 * log10(rms)).toFloat()
     }
 
-    private fun toDb(rms: Double): Float = if (rms < 1e-5) -100f else (20 * log10(rms)).toFloat()
-
-    private fun writeJson(file: File, mediaName: String, segs: List<Seg>) {
-        val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.US)
-        val arr = JSONArray()
-        segs.forEachIndexed { i, s ->
-            arr.put(JSONObject().apply {
-                put("index", i + 1)
-                put("fileStartMs", s.fileStartMs)
-                put("durationMs", s.durationMs)
-                put("wallClockStart", iso.format(Date(s.wallStart)))
-            })
-        }
-        val root = JSONObject().apply {
-            put("media", mediaName)
-            put("sampleRate", Cfg.SAMPLE_RATE)
-            put("segments", arr)
-        }
-        file.writeText(root.toString(2))
-    }
-
-    /** Copy to public storage. Half-written MediaStore row is removed on failure. Audio uri saved in app registry. */
     private fun export(file: File, mime: String, isAudio: Boolean): Boolean {
         var uri: Uri? = null
         return try {
@@ -443,6 +751,24 @@ class RecorderService : Service() {
         }
     }
 
+    private fun postAlertNotification(title: String, message: String) {
+        runCatching {
+            ensureChannel(this)
+            val open = PendingIntent.getActivity(
+                this, 2, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+            )
+            val n = Notification.Builder(this, ALERT_CHANNEL)
+                .setSmallIcon(R.drawable.ic_stat_voicegate)
+                .setContentTitle(title)
+                .setContentText(message)
+                .setStyle(Notification.BigTextStyle().bigText(message))
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .build()
+            getSystemService(NotificationManager::class.java).notify(NOTIF_ALERT_ID, n)
+        }
+    }
+
     private fun buildNotification(state: String): Notification {
         ensureChannel(this)
         val open = PendingIntent.getActivity(
@@ -465,7 +791,6 @@ class RecorderService : Service() {
         val detail = if (state.startsWith("ERROR")) state
         else "Segments ${Status.segments}  \u2022  Saved ${secs / 60}:${"%02d".format(secs % 60)}"
 
-        // tiny text so nothing is cut: 12 sp title, 10 sp details, wraps instead of "..."
         val rv = RemoteViews(packageName, R.layout.notification_status).apply {
             setTextViewText(R.id.n_title, title)
             setTextViewTextSize(R.id.n_title, TypedValue.COMPLEX_UNIT_SP, 12f)
