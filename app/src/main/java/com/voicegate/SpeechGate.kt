@@ -80,13 +80,13 @@ class SpeechGate(sensitivity: Int) {
         const val MIN_ABS_DB = -65f
     }
 
-    private val s = (sensitivity / 100f).coerceIn(0f, 1f)
-
     /** Strict (0) = 0.78 ... Sensitive (100) = 0.40 */
-    val startThreshold: Float = mix(0.78f, 0.40f, s)
-    private val endThreshold = max(0.15f, startThreshold - 0.20f)
-    private val needVoiced = mix(5f, 3f, s).roundToInt()
-    private val marginDb = mix(8f, 3f, s)
+    @Volatile
+    var startThreshold: Float = 0.59f
+        private set
+    @Volatile private var endThreshold = 0.39f
+    @Volatile private var needVoiced = 4
+    @Volatile private var marginDb = 5.5f
 
     private val hist = BooleanArray(WINDOW)
     private var histPos = 0
@@ -108,6 +108,20 @@ class SpeechGate(sensitivity: Int) {
     /** True while recording and the last frames look like silence (candidates for tail trimming). */
     val inSilence: Boolean get() = recording && smooth < endThreshold
 
+    init {
+        updateSensitivity(sensitivity)
+    }
+
+    /** Safe to call live while recording from the capture thread. */
+    fun updateSensitivity(sensitivity: Int) {
+        val s = (sensitivity / 100f).coerceIn(0f, 1f)
+        val start = mix(0.78f, 0.40f, s)
+        startThreshold = start
+        endThreshold = max(0.15f, start - 0.20f)
+        needVoiced = mix(5f, 3f, s).roundToInt()
+        marginDb = mix(8f, 3f, s)
+    }
+
     fun reset() {
         hist.fill(false)
         histPos = 0
@@ -124,9 +138,9 @@ class SpeechGate(sensitivity: Int) {
         smooth += 0.4f * (prob - smooth)
 
         if (!recording) {
-            // learn noise floor from clearly non-speech frames: falls fast, rises slowly (~16 s)
+            // learn noise floor from clearly non-speech frames: falls fast, rises ~16 s
             if (prob < 0.15f) {
-                val k = if (db < noiseFloorDb) 0.2f else 0.002f
+                val k = if (db < noiseFloorDb) 0.2f else 0.004f
                 noiseFloorDb = (noiseFloorDb + k * (db - noiseFloorDb)).coerceIn(-80f, -35f)
             }
             val loudEnough = db > MIN_ABS_DB && (db >= noiseFloorDb + marginDb || prob >= 0.9f)

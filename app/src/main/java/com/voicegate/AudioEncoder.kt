@@ -54,6 +54,10 @@ class AacEncoder(
     private var framesSinceFlush = 0
     private var finished = false
 
+    @Volatile
+    var droppedFrames = 0L
+        private set
+
     private val freqIndex = sampleRateIndex(sampleRate)
 
     init {
@@ -75,7 +79,10 @@ class AacEncoder(
             drain(false)
             idx = codec.dequeueInputBuffer(10_000)
         }
-        if (idx < 0) return
+        if (idx < 0) {
+            droppedFrames++
+            return
+        }
         val buf = codec.getInputBuffer(idx)!!
         buf.clear()
         buf.order(ByteOrder.LITTLE_ENDIAN)
@@ -171,6 +178,7 @@ class AacEncoder(
             try {
                 BufferedInputStream(FileInputStream(aacFile), 32 * 1024).use { ins ->
                     val hdr = ByteArray(7)
+                    val crcBuf = ByteArray(2)
                     var rawBuf = ByteArray(4096)
                     val info = MediaCodec.BufferInfo()
                     var track = -1
@@ -198,8 +206,8 @@ class AacEncoder(
 
                         val headerLen = if ((hdr[1].toInt() and 0x01) == 0) 9 else 7
                         if (headerLen == 9) {
-                            // Skip 2-byte CRC if present
-                            if (ins.skip(2) < 2) break
+                            // Reliably consume 2-byte CRC if present
+                            if (!readFully(ins, crcBuf, 0, 2)) break
                         }
                         val profile = ((hdr[2].toInt() and 0xC0) shr 6) + 1
                         val freqIdx = (hdr[2].toInt() and 0x3C) shr 2

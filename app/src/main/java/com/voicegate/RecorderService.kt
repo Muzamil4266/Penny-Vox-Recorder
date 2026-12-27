@@ -31,6 +31,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -45,10 +46,12 @@ object Status {
     @Volatile var prob = 0f
     @Volatile var db = -100f
     @Volatile var startThreshold = 0.55f
+    @Volatile var liveSensitivity = -1      // >= 0 triggers live SpeechGate update
     @Volatile var segments = 0
     @Volatile var recordedMs = 0L
     @Volatile var micTaken = false
     @Volatile var lastExport = ""
+    @Volatile var activeBaseName: String? = null
 }
 
 object Cfg {
@@ -56,7 +59,7 @@ object Cfg {
     const val FRAME_MS = 32                   // 512 samples @ 16 kHz
     const val PRE_ROLL_FRAMES = 20            // 640 ms before trigger (covers 256 ms confirm window)
     const val TAIL_FRAMES = 8                 // 256 ms of silence kept after speech
-    const val VAD_RESET_FRAMES = 1875         // reset VAD state every ~60 s of listening
+    const val VAD_RESET_FRAMES = 1875         // reset VAD state every ~60 s of quiet listening
     const val ROTATE_MS = 30L * 60 * 1000     // new file every 30 min of recorded audio
     const val MIN_FREE_BYTES = 50L * 1024 * 1024
     const val FRAME_POOL_SIZE = 256           // ~8 s of pooled 512-sample frames
@@ -119,13 +122,6 @@ class RecorderService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastNotifKey = ""
 
-    // Track active staging files so the crash-recovery sweep never touches them
-    @Volatile private var activeBaseName: String? = null
-
-    private val exporter = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "voicegate-export").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
-    }
-
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -135,6 +131,7 @@ class RecorderService : Service() {
             Prefs.setWant(this, false)
             if (captureThread == null) {
                 Status.running = false
+                Status.activeBaseName = null
                 releaseDnd()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -220,12 +217,17 @@ class RecorderService : Service() {
         val sensitivity = Prefs.sensitivity(this)
         val recDir = File(getExternalFilesDir(null), "recordings").apply { mkdirs() }
 
+        // Scoped per pipeline run so restarting the service never hits a shut-down executor
+        val exporter: ExecutorService = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "voicegate-export").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
+        }
+
         // Fixed pool of reusable frames (zero per-frame heap allocation)
         val pool = ArrayBlockingQueue<ShortArray>(Cfg.FRAME_POOL_SIZE)
         repeat(Cfg.FRAME_POOL_SIZE) { pool.offer(ShortArray(SileroVad.FRAME)) }
 
         val writeQueue = LinkedBlockingQueue<WriteCmd>(Cfg.FRAME_POOL_SIZE * 2)
-        val writerThread = Thread({ runWriter(recDir, codec, bitrate, pool, writeQueue) }, "voicegate-writer").also {
+        val writerThread = Thread({ runWriter(recDir, codec, bitrate, pool, writeQueue, exporter) }, "voicegate-writer").also {
             it.start()
         }
 
@@ -236,6 +238,7 @@ class RecorderService : Service() {
         Status.segments = 0
         Status.recordedMs = 0
         Status.micTaken = false
+        Status.liveSensitivity = -1
 
         var fatalError: String? = null
         try {
@@ -293,6 +296,14 @@ class RecorderService : Service() {
                         }
                         if (got < SileroVad.FRAME) break
 
+                        // Apply live sensitivity updates immediately while recording
+                        val liveSens = Status.liveSensitivity
+                        if (liveSens >= 0) {
+                            Status.liveSensitivity = -1
+                            gate.updateSensitivity(liveSens)
+                            Status.startThreshold = gate.startThreshold
+                        }
+
                         // Single-pass 80 Hz high-pass: feeds BOTH VAD and encoder/AutoGain
                         hp.processToShort(rawFrame, filtFloat, filtShort)
                         val db = rmsDbF(filtFloat)
@@ -321,8 +332,10 @@ class RecorderService : Service() {
                                 val wallStart = System.currentTimeMillis() - preCount.toLong() * Cfg.FRAME_MS
                                 writeQueue.offer(WriteCmd.BeginSeg(wallStart, preCount))
                                 ring.drain { f ->
-                                    enqueueFrame(f, true, pool, writeQueue)
-                                    segFramesWritten++
+                                    // Mark pre-roll unvoiced so AutoGain doesn't pump ambient room noise
+                                    if (enqueueFrame(f, false, pool, writeQueue)) {
+                                        segFramesWritten++
+                                    }
                                 }
                                 drainPendingToPool(pending, pool)
                                 Status.state = "RECORDING"
@@ -342,21 +355,29 @@ class RecorderService : Service() {
                                         pending.addLast(slot to gate.lastFrameVoiced)
                                     } else {
                                         segFramesWritten += flushAll(pending, pool, writeQueue)
-                                        enqueueFrame(filtShort, gate.lastFrameVoiced, pool, writeQueue)
-                                        segFramesWritten++
+                                        if (enqueueFrame(filtShort, gate.lastFrameVoiced, pool, writeQueue)) {
+                                            segFramesWritten++
+                                        }
                                     }
                                 } else {
                                     ring.add(filtShort)
-                                    if (++listenFrames >= Cfg.VAD_RESET_FRAMES) {
+                                    if (++listenFrames >= Cfg.VAD_RESET_FRAMES && gate.smooth < 0.1f) {
                                         vad.reset(); listenFrames = 0
                                     }
                                 }
                             }
                         }
 
-                        // Gapless rotation: Stage A only sends a Rotate command; Stage B & C handle I/O
-                        if (!gate.recording && segFramesWritten * Cfg.FRAME_MS >= Cfg.ROTATE_MS) {
-                            writeQueue.offer(WriteCmd.Rotate)
+                        // Gapless rotation with hard cap even during continuous speech
+                        if (segFramesWritten * Cfg.FRAME_MS >= Cfg.ROTATE_MS) {
+                            if (gate.recording) {
+                                flushAll(pending, pool, writeQueue)
+                                writeQueue.offer(WriteCmd.EndSeg)
+                                writeQueue.offer(WriteCmd.Rotate)
+                                writeQueue.offer(WriteCmd.BeginSeg(System.currentTimeMillis(), 0))
+                            } else {
+                                writeQueue.offer(WriteCmd.Rotate)
+                            }
                             segFramesWritten = 0L
                         }
 
@@ -398,16 +419,18 @@ class RecorderService : Service() {
         } catch (t: Throwable) {
             fatalError = "ERROR: ${t.javaClass.simpleName} ${t.message}"
         } finally {
-            if (fatalError == null) Status.state = "SAVING" else Status.state = fatalError!!
+            Status.state = fatalError ?: "SAVING"
             runCatching { vad?.close() }
 
-            // Drain Stage B writer cleanly
+            // Drain Stage B writer cleanly BEFORE shutting down exporter
             writeQueue.offer(WriteCmd.Shutdown)
-            runCatching { writerThread.join(10_000) }
+            runCatching { writerThread.join() }
 
             // Allow Stage C exporter to finish active export (bounded timeout)
             exporter.shutdown()
             runCatching { exporter.awaitTermination(30, TimeUnit.SECONDS) }
+
+            Status.activeBaseName = null
 
             // Only clear `want` if user explicitly stopped or fatal error cannot be retried
             if (userStop || fatalError != null) {
@@ -440,11 +463,14 @@ class RecorderService : Service() {
         voiced: Boolean,
         pool: ArrayBlockingQueue<ShortArray>,
         q: LinkedBlockingQueue<WriteCmd>
-    ) {
+    ): Boolean {
         val slot = borrowFrame(pool, src)
-        if (!q.offer(WriteCmd.Frame(slot, voiced))) {
+        return if (q.offer(WriteCmd.Frame(slot, voiced))) {
+            true
+        } else {
             // Queue full (extreme disk stall): return slot to pool rather than OOM
             pool.offer(slot)
+            false
         }
     }
 
@@ -488,15 +514,20 @@ class RecorderService : Service() {
 
     // ------------------------------------------------------------------ Stage B: Encoder & Writer
 
+    private fun newBaseName(): String =
+        "pennyvox_${SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())}"
+
     private fun runWriter(
         dir: File,
         codec: String,
         bitrate: Int,
         pool: ArrayBlockingQueue<ShortArray>,
-        q: LinkedBlockingQueue<WriteCmd>
+        q: LinkedBlockingQueue<WriteCmd>,
+        exporter: ExecutorService
     ) {
-        var out = Output(dir, codec, bitrate)
-        activeBaseName = out.baseName
+        var base = newBaseName()
+        Status.activeBaseName = base
+        var out = Output(dir, codec, bitrate, base)
 
         while (true) {
             val cmd = try {
@@ -513,21 +544,21 @@ class RecorderService : Service() {
                 is WriteCmd.EndSeg -> out.endSeg()
                 is WriteCmd.Rotate -> {
                     val job = out.finishForExport()
-                    if (job != null) exporter.submit { finalizeAndExport(job) }
-                    out = Output(dir, codec, bitrate)
-                    activeBaseName = out.baseName
+                    if (job != null) runCatching { exporter.submit { finalizeAndExport(job) } }
+                    base = newBaseName()
+                    Status.activeBaseName = base
+                    out = Output(dir, codec, bitrate, base)
                 }
                 is WriteCmd.Shutdown -> break
             }
         }
 
         val finalJob = out.finishForExport()
-        activeBaseName = null
-        if (finalJob != null) exporter.submit { finalizeAndExport(finalJob) }
+        Status.activeBaseName = null
+        if (finalJob != null) runCatching { exporter.submit { finalizeAndExport(finalJob) } }
     }
 
-    private inner class Output(dir: File, codec: String, bitrate: Int) {
-        val baseName = "pennyvox_${SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())}"
+    private inner class Output(dir: File, codec: String, bitrate: Int, val baseName: String) {
         private val aac = codec == "aac"
         private val media = File(dir, "$baseName.${if (aac) "aac" else "wav"}")
         private val jsonl = File(dir, "$baseName.jsonl")
@@ -641,7 +672,7 @@ class RecorderService : Service() {
      */
     private fun recoverOrphans(dir: File) {
         val files = dir.listFiles() ?: return
-        val active = activeBaseName
+        val active = Status.activeBaseName
         val bases = files
             .filter { it.isFile && it.extension in setOf("aac", "wav") && it.length() > 64 }
             .map { it.nameWithoutExtension }

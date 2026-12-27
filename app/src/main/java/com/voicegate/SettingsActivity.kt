@@ -108,7 +108,10 @@ class SettingsActivity : Activity() {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     sensLabel.text = sensName(p)
-                    if (fromUser) Prefs.setSensitivity(this@SettingsActivity, p)
+                    if (fromUser) {
+                        Prefs.setSensitivity(this@SettingsActivity, p)
+                        Status.liveSensitivity = p
+                    }
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
@@ -117,7 +120,7 @@ class SettingsActivity : Activity() {
         sensLabel.text = sensName(sens.progress)
         detectCard.addView(sensTop)
         detectCard.addView(sens)
-        detectCard.addView(note("Strict ignores noise and TV; Sensitive catches whispers. Applies on next start."))
+        detectCard.addView(note("Strict ignores noise and TV; Sensitive catches whispers. Applies live while recording."))
         root.addView(detectCard)
 
         // ---- Card 2: Audio format & bitrate
@@ -354,6 +357,7 @@ class SettingsActivity : Activity() {
 
     private fun restoreDefaults() {
         Prefs.resetDefaults(this)
+        Status.liveSensitivity = Prefs.DEF_SENS
         Toast.makeText(this, "Defaults restored", Toast.LENGTH_SHORT).show()
         when {
             !DndController.hasAccess(this) -> {

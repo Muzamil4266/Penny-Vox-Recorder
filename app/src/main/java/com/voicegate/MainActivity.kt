@@ -22,11 +22,13 @@ import android.provider.MediaStore
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -46,6 +48,7 @@ class MainActivity : Activity() {
         val greenSoft = 0x2422C55E
         val orange = 0xFFF97316.toInt()
         val blue = 0xFF38BDF8.toInt()
+        val blueSoft = 0x2438BDF8
         val yellow = 0xFFEAB308.toInt()
         val red = 0xFFEF4444.toInt()
         val redSoft = 0x1FEF4444
@@ -61,7 +64,17 @@ class MainActivity : Activity() {
         val mime: String
     )
 
-    private class RowViews(val btn: Button, val box: View, val seek: SeekBar, val time: TextView)
+    private data class SegmentMark(val index: Int, val fileStartMs: Long, val durationMs: Long)
+
+    private class RowViews(
+        val btn: Button,
+        val box: View,
+        val seek: SeekBar,
+        val time: TextView,
+        val speedBtn: Button,
+        val segScroll: HorizontalScrollView,
+        val segRow: LinearLayout
+    )
 
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var badgeDot: View
@@ -83,6 +96,7 @@ class MainActivity : Activity() {
     private var playingUri: Uri? = null
     private var active: RowViews? = null
     private var seeking = false
+    private var playbackSpeed = 1f
     private var wasRunning = false
     private var badgeKey = ""
     private var loadGen = 0
@@ -103,7 +117,8 @@ class MainActivity : Activity() {
     private val ticker = object : Runnable {
         override fun run() {
             refresh()
-            handler.postDelayed(this, 40)
+            val fast = Status.running || (player != null && runCatching { player?.isPlaying == true }.getOrDefault(false))
+            handler.postDelayed(this, if (fast) 40L else 500L)
         }
     }
 
@@ -383,7 +398,7 @@ class MainActivity : Activity() {
         stateListAnimator = null
         minWidth = 0; minimumWidth = 0
         minHeight = 0; minimumHeight = 0
-        setPadding(dp(14), dp(7), dp(14), dp(7))
+        setPadding(dp(12), dp(7), dp(12), dp(7))
     }
 
     private fun roundedBg(color: Int, radiusDp: Int, stroke: Int? = null): GradientDrawable =
@@ -452,6 +467,8 @@ class MainActivity : Activity() {
     private fun beginRecording() {
         stopPlayback()
         startForegroundService(Intent(this, RecorderService::class.java))
+        handler.removeCallbacks(ticker)
+        handler.post(ticker)
     }
 
     private fun notificationsOk(): Boolean {
@@ -576,6 +593,7 @@ class MainActivity : Activity() {
         val seen = HashSet<String>()
         val items = ArrayList<RecItem>()
         val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        val activeBase = Status.activeBaseName
 
         for (s in Prefs.known(this)) {
             try {
@@ -606,9 +624,14 @@ class MainActivity : Activity() {
             }
         } catch (_: Exception) {}
 
-        // Private leftovers; skip .json/.jsonl sidecars
+        // Private leftovers; skip .json/.jsonl sidecars and the currently active recording file
         File(getExternalFilesDir(null), "recordings")
-            .listFiles { f -> f.isFile && f.extension !in setOf("json", "jsonl") && f.length() > 0 }
+            .listFiles { f ->
+                f.isFile &&
+                    f.extension !in setOf("json", "jsonl") &&
+                    f.length() > 0 &&
+                    f.nameWithoutExtension != activeBase
+            }
             ?.forEach { f ->
                 if (items.none { it.name == f.name }) {
                     items.add(
@@ -662,7 +685,7 @@ class MainActivity : Activity() {
         val textCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = dp(12)
+                rightMargin = dp(8)
             }
         }
 
@@ -689,14 +712,20 @@ class MainActivity : Activity() {
         textCol.addView(sub)
 
         val playBtn = pill("Play", Palette.greenSoft, Palette.green)
+        val shareBtn = pill("Share", Palette.blueSoft, Palette.blue).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = dp(6) }
+        }
         val delBtn = pill("Delete", Palette.redSoft, Palette.red).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = dp(8) }
+            ).apply { leftMargin = dp(6) }
         }
 
         topRow.addView(textCol)
         topRow.addView(playBtn)
+        topRow.addView(shareBtn)
         topRow.addView(delBtn)
 
         val seek = SeekBar(this).apply {
@@ -711,19 +740,43 @@ class MainActivity : Activity() {
             textSize = 11.5f
             fontFeatureSettings = "tnum"
             text = "0:00 / ${fmtMs(item.durMs)}"
-            setPadding(dp(8), 0, 0, 0)
+            setPadding(dp(8), 0, dp(8), 0)
         }
-        val box = LinearLayout(this).apply {
+        val speedBtn = pill(speedLabel(playbackSpeed), Palette.neutralSoft, Palette.textPrimary, stroke = Palette.stroke).apply {
+            textSize = 11f
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        }
+        val seekRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            addView(seek)
+            addView(time)
+            addView(speedBtn)
+        }
+
+        val segRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val segScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+            addView(segRow)
+        }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(10) }
-            addView(seek)
-            addView(time)
+            addView(seekRow)
+            addView(segScroll)
         }
-        val rv = RowViews(playBtn, box, seek, time)
+        val rv = RowViews(playBtn, box, seek, time, speedBtn, segScroll, segRow)
 
         seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
@@ -734,7 +787,9 @@ class MainActivity : Activity() {
             override fun onStartTrackingTouch(sb: SeekBar?) { seeking = true }
             override fun onStopTrackingTouch(sb: SeekBar?) { seeking = false }
         })
+        speedBtn.setOnClickListener { cycleSpeed(rv) }
         playBtn.setOnClickListener { togglePlay(item, rv) }
+        shareBtn.setOnClickListener { shareItem(item) }
         delBtn.setOnClickListener { confirmDelete(item) }
 
         row.addView(topRow)
@@ -746,11 +801,130 @@ class MainActivity : Activity() {
             box.visibility = View.VISIBLE
             seek.max = mp.duration.coerceAtLeast(1)
             playBtn.text = if (mp.isPlaying) "Pause" else "Play"
+            loadSegmentsAsync(item, rv)
         }
         return row
     }
 
+    // ------------------------------------------------------------------ share
+
+    private fun shareItem(item: RecItem) {
+        if (item.uri.scheme == "file") {
+            toast("This clip is still in private storage and could not be exported yet")
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = item.mime
+                putExtra(Intent.EXTRA_STREAM, item.uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "Share recording"))
+        } catch (e: Exception) {
+            toast("Share failed: ${e.message}")
+        }
+    }
+
+    // ------------------------------------------------------------------ sidecar segments
+
+    private fun loadSegmentsAsync(item: RecItem, rv: RowViews) {
+        Thread {
+            val marks = readSidecarSegments(item)
+            if (marks.isEmpty()) return@Thread
+            runOnUiThread {
+                if (isDestroyed || active !== rv || playingUri != item.uri) return@runOnUiThread
+                rv.segRow.removeAllViews()
+                marks.forEach { m ->
+                    val chip = pill(
+                        "#${m.index} ${fmtMs(m.fileStartMs)}",
+                        Palette.neutralSoft,
+                        Palette.textSecondary,
+                        stroke = Palette.stroke
+                    ).apply {
+                        textSize = 11f
+                        setPadding(dp(10), dp(4), dp(10), dp(4))
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { rightMargin = dp(6) }
+                        setOnClickListener {
+                            player?.seekTo(m.fileStartMs.toInt())
+                            rv.seek.progress = m.fileStartMs.toInt()
+                            rv.time.put("${fmtMs(m.fileStartMs)} / ${fmtMs(player?.duration?.toLong() ?: 0L)}")
+                        }
+                    }
+                    rv.segRow.addView(chip)
+                }
+                rv.segScroll.visibility = View.VISIBLE
+            }
+        }.start()
+    }
+
+    private fun readSidecarSegments(item: RecItem): List<SegmentMark> {
+        val text = try {
+            if (item.uri.scheme == "file") {
+                val f = File(item.uri.path ?: return emptyList())
+                val jsonFile = File(f.parentFile, f.nameWithoutExtension + ".json")
+                if (jsonFile.exists()) jsonFile.readText() else return emptyList()
+            } else {
+                val jsonName = item.name.substringBeforeLast('.') + ".json"
+                val sel = "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+                val args = arrayOf(jsonName, "Download/Penny Vox Recorder%")
+                contentResolver.query(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.MediaColumns._ID),
+                    sel, args, null
+                )?.use { c ->
+                    if (!c.moveToFirst()) return emptyList()
+                    val id = c.getLong(c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID))
+                    val uri = Uri.withAppendedPath(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id.toString())
+                    contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                } ?: return emptyList()
+            }
+        } catch (_: Exception) {
+            return emptyList()
+        }
+
+        return try {
+            val arr = JSONObject(text).optJSONArray("segments") ?: return emptyList()
+            val out = ArrayList<SegmentMark>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                out.add(
+                    SegmentMark(
+                        index = o.optInt("index", i + 1),
+                        fileStartMs = o.optLong("fileStartMs", 0L),
+                        durationMs = o.optLong("durationMs", 0L)
+                    )
+                )
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     // ------------------------------------------------------------------ playback
+
+    private fun speedLabel(s: Float): String = when {
+        s >= 1.9f -> "2\u00D7"
+        s >= 1.4f -> "1.5\u00D7"
+        else -> "1\u00D7"
+    }
+
+    private fun cycleSpeed(rv: RowViews) {
+        playbackSpeed = when {
+            playbackSpeed < 1.25f -> 1.5f
+            playbackSpeed < 1.75f -> 2f
+            else -> 1f
+        }
+        rv.speedBtn.text = speedLabel(playbackSpeed)
+        val mp = player ?: return
+        runCatching {
+            val wasPlaying = mp.isPlaying
+            mp.playbackParams = mp.playbackParams.setSpeed(playbackSpeed)
+            if (!wasPlaying) mp.pause()
+        }
+    }
 
     private fun togglePlay(item: RecItem, rv: RowViews) {
         if (Status.running) {
@@ -761,7 +935,12 @@ class MainActivity : Activity() {
         if (cur != null && playingUri == item.uri) {
             try {
                 if (cur.isPlaying) { cur.pause(); rv.btn.text = "Play" }
-                else { cur.start(); rv.btn.text = "Pause" }
+                else {
+                    cur.start()
+                    rv.btn.text = "Pause"
+                    handler.removeCallbacks(ticker)
+                    handler.post(ticker)
+                }
             } catch (_: Exception) { stopPlayback() }
             return
         }
@@ -788,6 +967,9 @@ class MainActivity : Activity() {
                 mp.setDataSource(this, item.uri)
             }
             mp.prepare()
+            if (playbackSpeed != 1f) {
+                runCatching { mp.playbackParams = mp.playbackParams.setSpeed(playbackSpeed) }
+            }
             mp.start()
         } catch (e: Exception) {
             runCatching { mp.release() }
@@ -798,9 +980,13 @@ class MainActivity : Activity() {
         playingUri = item.uri
         active = rv
         rv.btn.text = "Pause"
+        rv.speedBtn.text = speedLabel(playbackSpeed)
         rv.box.visibility = View.VISIBLE
         rv.seek.max = mp.duration.coerceAtLeast(1)
         rv.seek.progress = 0
+        loadSegmentsAsync(item, rv)
+        handler.removeCallbacks(ticker)
+        handler.post(ticker)
         mp.setOnCompletionListener { stopPlayback() }
         mp.setOnErrorListener { _, _, _ -> stopPlayback(); toast("Playback error"); true }
     }
@@ -813,6 +999,8 @@ class MainActivity : Activity() {
         active?.let {
             it.btn.text = "Play"
             it.box.visibility = View.GONE
+            it.segScroll.visibility = View.GONE
+            it.segRow.removeAllViews()
             it.seek.progress = 0
         }
         active = null
